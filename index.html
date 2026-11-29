@@ -335,7 +335,13 @@ Events.on(engine, 'collisionStart', e => {
   for (const p of e.pairs) {
     const a = p.bodyA, b = p.bodyB;
     const rv = Math.hypot(a.velocity.x - b.velocity.x, a.velocity.y - b.velocity.y);
-    if (rv > 2.5) { tick(Math.min(1, rv / 25)); lastTick = t; break; }
+    if (rv > 2.5) {
+      const v = Math.min(1, rv / 25);
+      tick(v); lastTick = t;
+      // keep the knock in the recording so the replay sounds the same
+      if (rec && tEnd === null && tStart !== null) recEv.push([Math.round(t - tStart), +v.toFixed(2)]);
+      break;
+    }
   }
 });
 
@@ -472,7 +478,7 @@ function drawToken(t, x, y, a, lifted) {
 // A run is recorded as poses (not inputs), ~20 per second: [t, tiltX, tiltY, then x, y, angle, seated for each heart].
 const REPLAY_KEY = 'jeux-hearts-best-replay';
 const REC_STEP = 50, REC_MAX = 10 * 60 * 1000;
-let rec = null, lastRun = null, bestRun = null, lastRecT = -1e9;
+let rec = null, recEv = [], lastRun = null, bestRun = null, lastRecT = -1e9;
 let replay = null; // {run, t0, label, i}
 try { const r = JSON.parse(localStorage.getItem(REPLAY_KEY) || 'null'); if (r && r.f && r.ms && best && Math.abs(r.ms - best) < 1) bestRun = r; } catch (e) {}
 const btnReplayLast = document.getElementById('btnReplayLast');
@@ -493,7 +499,7 @@ function startReplay(label) {
   const run = label === 'best' ? bestRun : lastRun;
   if (!run) return;
   audio();
-  replay = { run, label, t0: performance.now(), i: 0, seated: run.f[0].filter((_, k) => k > 2 && (k - 3) % 4 === 3).map(v => !!v) };
+  replay = { run, label, t0: performance.now(), i: 0, ei: 0, seated: run.f[0].filter((_, k) => k > 2 && (k - 3) % 4 === 3).map(v => !!v) };
   replayTag.hidden = false;
   replayTag.textContent = label === 'best' ? 'REPLAY · ベスト' : 'REPLAY · 今回';
   doneEl.hidden = true;
@@ -511,7 +517,7 @@ refreshReplayButtons();
 
 function onFinishRecord(ms, isBest) {
   if (!rec) return;
-  lastRun = { ms, f: rec };
+  lastRun = { ms, f: rec, e: recEv };
   rec = null;
   if (isBest) {
     bestRun = lastRun;
@@ -548,6 +554,8 @@ function replayPoses(now) {
     replay.seated[k] = seated;
     return { t, x: L(A[o], B[o]), y: L(A[o + 1], B[o + 1]), a: L(A[o + 2], B[o + 2]), seated };
   });
+  const ev = replay.run.e || [];
+  while (replay.ei < ev.length && ev[replay.ei][0] <= rt) { tick(ev[replay.ei][1]); replay.ei++; }
   const done = rt >= f[f.length - 1][0];
   timeEl.textContent = fmt(Math.min(rt, replay.run.ms));
   countEl.textContent = poses.filter(p => p.seated).length + ' / ' + recesses.length;
@@ -568,7 +576,7 @@ function frame(now) {
     sx += (tx - sx) * k; sy += (ty - sy) * k;
     const rad = Math.PI / 180;
     GX = Math.sin(sx * rad); GY = Math.sin(sy * rad);
-    if (tStart === null && Math.hypot(GX, GY) >= MU_S) { tStart = now; rec = []; lastRecT = -1e9; }
+    if (tStart === null && Math.hypot(GX, GY) >= MU_S) { tStart = now; rec = []; recEv = []; lastRecT = -1e9; }
     if (tStart !== null && tEnd === null) timeEl.textContent = fmt(now - tStart);
     Engine.update(engine, dt);
     checkSeats();
