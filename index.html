@@ -264,6 +264,7 @@ function seat(t, r) {
   Body.setStatic(b, true);
   b.collisionFilter.mask = 0;
   thunk(0.9);
+  if (rec && tEnd === null && tStart !== null) recEv.push([Math.round(performance.now() - tStart), 0.9, 1]);
   try { navigator.vibrate && navigator.vibrate(18); } catch (e) {}
   updateCount();
 }
@@ -517,7 +518,7 @@ refreshReplayButtons();
 
 function onFinishRecord(ms, isBest) {
   if (!rec) return;
-  lastRun = { ms, f: rec, e: recEv };
+  lastRun = { v: 2, ms, f: rec, e: recEv };
   rec = null;
   if (isBest) {
     bestRun = lastRun;
@@ -543,19 +544,24 @@ function livePoses(now) {
 
 function replayPoses(now) {
   const f = replay.run.f, rt = now - replay.t0;
-  while (replay.i < f.length - 2 && f[replay.i + 1][0] <= rt) replay.i++;
+  while (replay.i < f.length - 1 && f[replay.i + 1][0] <= rt) replay.i++;
   const A = f[replay.i], B = f[Math.min(replay.i + 1, f.length - 1)];
   const u = B[0] > A[0] ? Math.max(0, Math.min(1, (rt - A[0]) / (B[0] - A[0]))) : 0;
   const L = (a, b) => a + (b - a) * u;
   const poses = tokens.map((t, k) => {
     const o = 3 + k * 4;
     const seated = !!A[o + 3];
-    if (seated && !replay.seated[k]) thunk(0.9);
+    if (seated && !replay.seated[k] && !replay.run.v) thunk(0.9); // older recordings have no seat sounds stored
     replay.seated[k] = seated;
     return { t, x: L(A[o], B[o]), y: L(A[o + 1], B[o + 1]), a: L(A[o + 2], B[o + 2]), seated };
   });
   const ev = replay.run.e || [];
-  while (replay.ei < ev.length && ev[replay.ei][0] <= rt) { tick(ev[replay.ei][1]); replay.ei++; }
+  // every sound the live play made, at the same moment: knocks (tick) and hearts dropping home (thunk)
+  while (replay.ei < ev.length && ev[replay.ei][0] <= rt) {
+    const [, v, kind] = ev[replay.ei++];
+    if (kind === 1) { thunk(v); try { navigator.vibrate && navigator.vibrate(18); } catch (e) {} }
+    else tick(v);
+  }
   const done = rt >= f[f.length - 1][0];
   timeEl.textContent = fmt(Math.min(rt, replay.run.ms));
   countEl.textContent = poses.filter(p => p.seated).length + ' / ' + recesses.length;
