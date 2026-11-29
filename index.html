@@ -46,6 +46,7 @@ h1 small { font-family: var(--body); font-size: 12px; letter-spacing: .08em; col
 .clock .time { font-size: 22px; min-width: 4.5em; color: var(--paper); letter-spacing: .02em; }
 .clock .best { color: var(--muted); font-size: 13px; min-width: 4.5em; text-align: right; }
 .clock .best b { color: var(--gold); font-weight: 700; }
+.replay-tag { position: absolute; top: 8px; left: 8px; padding: 2px 8px; border-radius: 3px; background: rgba(20,12,8,.72); color: var(--gold); font-size: 12px; letter-spacing: .12em; pointer-events: none; }
 .done small { display: block; font-family: var(--body); font-size: 15px; letter-spacing: .06em; margin-top: 4px; }
 
 .stage { perspective: 1100px; touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -120,6 +121,7 @@ button:disabled { opacity: .5; cursor: default; }
       <div class="well">
         <canvas id="cv" aria-label="傾けて遊ぶ箱。ハートの駒を元のくぼみに戻します。"></canvas>
         <div class="glass" id="glass"></div>
+        <div class="replay-tag" id="replayTag" hidden>REPLAY</div>
         <div class="done" id="done" hidden>Complet<small id="doneMsg"></small></div>
       </div>
     </div>
@@ -130,7 +132,11 @@ button:disabled { opacity: .5; cursor: default; }
     <button id="btnLevel" disabled>いまの角度を水平にする</button>
     <button id="btnShuffle">ばらまいて、もう一度</button>
   </div>
-  <div class="status" id="status">箱を指（またはマウス）で押すように引っぱると傾きます。パソコンでは矢印キーでも傾きます。箱を傾けた瞬間からタイムが動き、全部戻すと止まります。</div>
+  <div class="controls">
+    <button id="btnReplayLast" disabled>リプレイ（今回）</button>
+    <button id="btnReplayBest" disabled>リプレイ（ベスト）</button>
+  </div>
+  <div class="status" id="status">箱を指（またはマウス）で押すように引っぱると傾きます。パソコンでは矢印キーでも傾きます。箱を傾けた瞬間からタイムが動き、全部戻すと止まります。完成すると、その回とベストの回をリプレイで見返せます。</div>
 
   <div class="notes">
     <p>図像：British Library, Stowe MS 955, fol. 13r。Pierre Sala『小さな恋の本（Petit Livre d'Amour）』c. 1500。網で飛ぶハートを捕らえる二人の女性。大英図書館の記載では英国以外のほとんどの国でパブリックドメイン。<a href="https://iiif.bl.uk/uv/#?manifest=https://bl.digirati.io/iiif/ark:/81055/vdc_100165174752.0x000001" target="_blank" rel="noopener">ビューアで原本を見る</a></p>
@@ -171,7 +177,10 @@ function finish() {
   tEnd = performance.now();
   const ms = tEnd - (tStart ?? tEnd);
   timeEl.textContent = fmt(ms);
-  if (!best || ms < best) {
+  const isBest = !best || ms < best;
+  if (rec) { const ps = livePoses(tEnd).map(p => p.t.seated ? { ...p, x: p.t.seated.x, y: p.t.seated.y, a: 0 } : p); recordFrame(ms, ps); }
+  setTimeout(() => onFinishRecord(ms, isBest), 0);
+  if (isBest) {
     doneMsg.textContent = best ? 'ベスト更新 ' + fmt(ms) + '（前 ' + fmt(best) + '）' : 'はじめての記録 ' + fmt(ms);
     best = ms; showBest();
     try { localStorage.setItem(BEST_KEY, String(ms)); } catch (e) {}
@@ -213,6 +222,8 @@ Composite.add(engine.world, tokens.map(t => t.body));
 function fits(t, r) { return true; }
 
 function shuffle() {
+  if (replay) stopReplay();
+  rec = null;
   doneEl.hidden = true;
   tStart = null; tEnd = null; timeEl.textContent = fmt(0);
   const placed = [];
@@ -457,41 +468,125 @@ function drawToken(t, x, y, a, lifted) {
   ctx.restore();
 }
 
+// ---------- replay ----------
+// A run is recorded as poses (not inputs), ~20 per second: [t, tiltX, tiltY, then x, y, angle, seated for each heart].
+const REPLAY_KEY = 'jeux-hearts-best-replay';
+const REC_STEP = 50, REC_MAX = 10 * 60 * 1000;
+let rec = null, lastRun = null, bestRun = null, lastRecT = -1e9;
+let replay = null; // {run, t0, label, i}
+try { const r = JSON.parse(localStorage.getItem(REPLAY_KEY) || 'null'); if (r && r.f && r.ms && best && Math.abs(r.ms - best) < 1) bestRun = r; } catch (e) {}
+const btnReplayLast = document.getElementById('btnReplayLast');
+const btnReplayBest = document.getElementById('btnReplayBest');
+const replayTag = document.getElementById('replayTag');
+function refreshReplayButtons() {
+  btnReplayLast.disabled = !lastRun && !replay;
+  btnReplayBest.disabled = !bestRun && !replay;
+  btnReplayLast.textContent = replay && replay.label === 'last' ? 'リプレイを止める' : 'リプレイ（今回）';
+  btnReplayBest.textContent = replay && replay.label === 'best' ? 'リプレイを止める' : 'リプレイ（ベスト）';
+}
+function recordFrame(t, poses) {
+  const f = [Math.round(t), +sx.toFixed(1), +sy.toFixed(1)];
+  for (const p of poses) f.push(Math.round(p.x), Math.round(p.y), +p.a.toFixed(2), p.seated ? 1 : 0);
+  rec.push(f);
+}
+function startReplay(label) {
+  const run = label === 'best' ? bestRun : lastRun;
+  if (!run) return;
+  audio();
+  replay = { run, label, t0: performance.now(), i: 0, seated: run.f[0].filter((_, k) => k > 2 && (k - 3) % 4 === 3).map(v => !!v) };
+  replayTag.hidden = false;
+  replayTag.textContent = label === 'best' ? 'REPLAY · ベスト' : 'REPLAY · 今回';
+  doneEl.hidden = true;
+  refreshReplayButtons();
+}
+function stopReplay() {
+  replay = null; replayTag.hidden = true;
+  timeEl.textContent = fmt(tEnd !== null && tStart !== null ? tEnd - tStart : tStart !== null ? performance.now() - tStart : 0);
+  if (tEnd !== null) doneEl.hidden = false;
+  refreshReplayButtons();
+}
+btnReplayLast.addEventListener('click', () => { replay ? stopReplay() : startReplay('last'); });
+btnReplayBest.addEventListener('click', () => { replay ? stopReplay() : startReplay('best'); });
+refreshReplayButtons();
+
+function onFinishRecord(ms, isBest) {
+  if (!rec) return;
+  lastRun = { ms, f: rec };
+  rec = null;
+  if (isBest) {
+    bestRun = lastRun;
+    try { localStorage.setItem(REPLAY_KEY, JSON.stringify(bestRun)); } catch (e) {}
+  }
+  refreshReplayButtons();
+}
+
+function livePoses(now) {
+  return tokens.map(t => {
+    let x = t.body.position.x, y = t.body.position.y, a = t.body.angle;
+    if (t.seated && t.anim) {
+      const p = Math.min(1, (now - t.anim.t0) / 160);
+      const e = 1 - Math.pow(1 - p, 3);
+      x = t.anim.x0 + (t.anim.x1 - t.anim.x0) * e;
+      y = t.anim.y0 + (t.anim.y1 - t.anim.y0) * e;
+      a = t.anim.a0 + (t.anim.a1 - t.anim.a0) * e;
+      if (p >= 1) { Body.setPosition(t.body, { x: t.anim.x1, y: t.anim.y1 }); Body.setAngle(t.body, 0); t.anim = null; }
+    }
+    return { t, x, y, a, seated: !!t.seated };
+  });
+}
+
+function replayPoses(now) {
+  const f = replay.run.f, rt = now - replay.t0;
+  while (replay.i < f.length - 2 && f[replay.i + 1][0] <= rt) replay.i++;
+  const A = f[replay.i], B = f[Math.min(replay.i + 1, f.length - 1)];
+  const u = B[0] > A[0] ? Math.max(0, Math.min(1, (rt - A[0]) / (B[0] - A[0]))) : 0;
+  const L = (a, b) => a + (b - a) * u;
+  const poses = tokens.map((t, k) => {
+    const o = 3 + k * 4;
+    const seated = !!A[o + 3];
+    if (seated && !replay.seated[k]) thunk(0.9);
+    replay.seated[k] = seated;
+    return { t, x: L(A[o], B[o]), y: L(A[o + 1], B[o + 1]), a: L(A[o + 2], B[o + 2]), seated };
+  });
+  const done = rt >= f[f.length - 1][0];
+  timeEl.textContent = fmt(Math.min(rt, replay.run.ms));
+  countEl.textContent = poses.filter(p => p.seated).length + ' / ' + recesses.length;
+  return { poses, tilt: [L(A[1], B[1]), L(A[2], B[2])], done, rt };
+}
+
 let last = performance.now();
 function frame(now) {
   const dt = Math.min(32, now - last); last = now;
-  // smooth tilt a little: the box has weight
-  const k = 1 - Math.exp(-dt / 70);
-  sx += (tx - sx) * k; sy += (ty - sy) * k;
-  const rad = Math.PI / 180;
-  GX = Math.sin(sx * rad); GY = Math.sin(sy * rad);
-  if (tStart === null && Math.hypot(GX, GY) >= MU_S) tStart = now;
-  if (tStart !== null && tEnd === null) timeEl.textContent = fmt(now - tStart);
-  Engine.update(engine, dt);
-  checkSeats();
+  let poses, bx, by;
+  if (replay) {
+    const r = replayPoses(now);
+    poses = r.poses; [bx, by] = r.tilt;
+    if (r.done && r.rt > replay.run.f[replay.run.f.length - 1][0] + 1200) { stopReplay(); updateCount(); }
+  } else {
+    // smooth tilt a little: the box has weight
+    const k = 1 - Math.exp(-dt / 70);
+    sx += (tx - sx) * k; sy += (ty - sy) * k;
+    const rad = Math.PI / 180;
+    GX = Math.sin(sx * rad); GY = Math.sin(sy * rad);
+    if (tStart === null && Math.hypot(GX, GY) >= MU_S) { tStart = now; rec = []; lastRecT = -1e9; }
+    if (tStart !== null && tEnd === null) timeEl.textContent = fmt(now - tStart);
+    Engine.update(engine, dt);
+    checkSeats();
+    poses = livePoses(now);
+    bx = sx; by = sy;
+    if (rec && tEnd === null && now - lastRecT >= REC_STEP && now - tStart < REC_MAX) { recordFrame(now - tStart, poses); lastRecT = now; }
+  }
 
-  box.style.transform = `rotateX(${(-sy * 0.3).toFixed(2)}deg) rotateY(${(sx * 0.3).toFixed(2)}deg)`;
-  glass.style.setProperty('--ga', (115 + sx * 1.2 - sy * 0.6).toFixed(1) + 'deg');
+  box.style.transform = `rotateX(${(-by * 0.3).toFixed(2)}deg) rotateY(${(bx * 0.3).toFixed(2)}deg)`;
+  glass.style.setProperty('--ga', (115 + bx * 1.2 - by * 0.6).toFixed(1) + 'deg');
 
   if (W && img.complete && img.naturalWidth) {
     ctx.setTransform(S, 0, 0, S, 0, 0);
     ctx.drawImage(img, 0, 0, IMG_W, IMG_H);
     for (const r of recesses) drawRecess(r);
     // seated tokens first, then free ones on top
-    for (const t of tokens) {
-      if (!t.seated) continue;
-      let x = t.body.position.x, y = t.body.position.y, a = t.body.angle;
-      if (t.anim) {
-        const p = Math.min(1, (now - t.anim.t0) / 160);
-        const e = 1 - Math.pow(1 - p, 3);
-        x = t.anim.x0 + (t.anim.x1 - t.anim.x0) * e;
-        y = t.anim.y0 + (t.anim.y1 - t.anim.y0) * e;
-        a = t.anim.a0 + (t.anim.a1 - t.anim.a0) * e;
-        if (p >= 1) { Body.setPosition(t.body, { x: t.anim.x1, y: t.anim.y1 }); Body.setAngle(t.body, 0); t.anim = null; }
-      }
-      drawToken(t, x, y, a, false);
-    }
-    for (const t of tokens) if (!t.seated) drawToken(t, t.body.position.x, t.body.position.y, t.body.angle, true);
+    for (const p of poses) if (p.seated) drawToken(p.t, p.x, p.y, p.a, false);
+    for (const p of poses) if (!p.seated) drawToken(p.t, p.x, p.y, p.a, true);
   }
   requestAnimationFrame(frame);
 }
